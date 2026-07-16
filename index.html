@@ -39,6 +39,7 @@ function annualMemberTotals(fy){
 }
 function xlsxEscText(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[m]))}
 function xlsxCol(n){let s='';for(;n>0;n=Math.floor((n-1)/26))s=String.fromCharCode(65+(n-1)%26)+s;return s}
+function annualMemberParts(v){const s=String(v??'').trim(),m=s.match(/^([0-9]{3}) +(.+)$/);return m?{no:m[1],name:m[2].trim()}:{no:'',name:s}}
 function xlsxReplaceCell(xml,ref,kind,value,formula=''){
  const safeRef=ref.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
  const re=new RegExp(`<x:c\\b(?=[^>]*\\br="${safeRef}"(?:\\s|/|>))[^>]*?(?:\\/>|>[\\s\\S]*?<\\/x:c>)`);
@@ -64,9 +65,9 @@ async function buildFiscalXlsx(fy){
  const setBlock=(startIndex,startRow)=>{
   const names=data.members.slice(startIndex,startIndex+9);
   for(let i=0;i<9;i++){
-   const col=xlsxCol(i+2),name=names[i]||'';
-   xml=xlsxReplaceCell(xml,`${col}${startRow}`,name?'text':'blank',name?String(startIndex+i+1):'');
-   xml=xlsxReplaceCell(xml,`${col}${startRow+1}`,name?'text':'blank',name);
+   const col=xlsxCol(i+2),raw=names[i]||'',parts=annualMemberParts(raw);
+   xml=xlsxReplaceCell(xml,`${col}${startRow}`,parts.no?'number':'blank',parts.no?Number(parts.no):'');
+   xml=xlsxReplaceCell(xml,`${col}${startRow+1}`,raw?'text':'blank',parts.name);
   }
   data.months.forEach((mm,mi)=>{
    const r=startRow+2+mi;xml=xlsxReplaceCell(xml,`A${r}`,'text',mm.label);let rowTotal=0,hasAny=false;
