@@ -10,6 +10,7 @@
 <section id="sec-settings" class="section"><div class="card"><h2>設定・組合員名簿</h2><label>組合名</label><input id="orgName" value="千葉県東葛個人タクシー協同組合"><label>経理部長名</label><input id="accountingName" placeholder="氏名"><label>行動費単価（円／時間）</label><input id="hourly" type="number" value="2000"><label>交通費単価（円／回）</label><input id="transportUnit" type="number" value="1000"><button id="saveSettings" class="primary" style="margin-top:13px">設定を保存</button><h3>組合員名簿</h3><div class="grid2"><input id="newMember" placeholder="組合員氏名"><button id="addMember" class="green">名簿へ追加</button></div><div id="roster"></div><hr style="border:0;border-top:1px solid var(--line);margin:20px 0"><div class="btnrow"><button id="backupBtn" class="outline">バックアップ保存</button><label class="btn secondary" style="display:flex;align-items:center;justify-content:center">バックアップ復元<input id="restoreInput" type="file" accept="application/json" hidden></label></div></div></section>
 </main><nav><button data-sec="input" class="active"><span>✍️</span>予定入力</button><button data-sec="list"><span>📋</span>一覧</button><button data-sec="pdf"><span>📄</span>PDF・集計</button><button data-sec="settings"><span>⚙️</span>設定</button></nav>
 <div id="timeModal" class="modal"><div class="sheet"><h2 id="timeTitle">時刻を選択</h2><div class="tsel"><select id="hh"></select><div class="colon">:</div><select id="mm"></select></div><div class="btnrow"><button id="timeCancel" class="secondary">戻る</button><button id="timeOk" class="primary">この時刻に決定</button></div></div></div>
+<script src="./jszip.min.js"></script>
 <script>
 'use strict';const $=id=>document.getElementById(id);const KEY='generalMemberAccountingPwa_v2';const OLD_KEY='generalMemberAccountingPwa_v1';let state={settings:{org:'千葉県東葛個人タクシー協同組合',accounting:'',hourly:2000,transportUnit:1000},members:[],records:[]};try{const raw=localStorage.getItem(KEY)||localStorage.getItem(OLD_KEY);const x=raw?JSON.parse(raw):null;if(x&&typeof x==='object')state={...state,...x,settings:{...state.settings,...(x.settings||{})}}}catch{};if(!Array.isArray(state.members))state.members=[];if(!Array.isArray(state.records))state.records=[];state.records=state.records.filter(r=>r&&typeof r==='object').map(r=>({...r,members:Array.isArray(r.members)?r.members:[]}));
 function save(){localStorage.setItem(KEY,JSON.stringify(state))}function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]))}function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,8)}function minutes(a,b){if(!a||!b)return 0;let [h1,m1]=a.split(':').map(Number),[h2,m2]=b.split(':').map(Number),v=(h2*60+m2)-(h1*60+m1);return v<0?v+1440:v}function yen(v){return Math.round(Number(v)||0).toLocaleString('ja-JP')+'円'}function fmtMin(v){return Math.floor(v/60)+'時間'+(v%60)+'分'}function tc(r){return Math.max(0,Number(r&&r.transportCount)||0)}function actionAmt(r){return Math.round(minutes(r.start,r.end)/60*state.settings.hourly)}function transportAmt(r){return Math.round(tc(r)*(Number(state.settings.transportUnit)||1000))}
@@ -36,50 +37,65 @@ function annualMemberTotals(fy){
  state.records.forEach(r=>{const d=String(r.date||'');if(d<`${fy}-04-01`||d>`${fy+1}-03-31`)return;const key=d.slice(0,7),amount=actionAmt(r)+transportAmt(r);(r.members||[]).forEach(n=>{if(totals[n]&&totals[n][key]!=null)totals[n][key]+=amount})});
  return{members,months,totals}
 }
-function xlsxXmlEsc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[m]))}
+function xlsxEscText(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[m]))}
 function xlsxCol(n){let s='';for(;n>0;n=Math.floor((n-1)/26))s=String.fromCharCode(65+(n-1)%26)+s;return s}
-function xlsxUtf8(s){return new TextEncoder().encode(String(s))}
-function xlsxU16(n){const b=new Uint8Array(2);new DataView(b.buffer).setUint16(0,n,true);return b}
-function xlsxU32(n){const b=new Uint8Array(4);new DataView(b.buffer).setUint32(0,n>>>0,true);return b}
-function xlsxJoin(parts){const size=parts.reduce((s,p)=>s+p.length,0),out=new Uint8Array(size);let pos=0;parts.forEach(p=>{out.set(p,pos);pos+=p.length});return out}
-const XLSX_CRC_TABLE=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=(c&1)?0xedb88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
-function xlsxCrc32(bytes){let c=0xffffffff;for(let i=0;i<bytes.length;i++)c=XLSX_CRC_TABLE[(c^bytes[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
-function xlsxDos(date){const y=Math.max(1980,date.getFullYear()),time=(date.getHours()<<11)|(date.getMinutes()<<5)|(date.getSeconds()>>1),day=((y-1980)<<9)|((date.getMonth()+1)<<5)|date.getDate();return{time,day}}
-function xlsxZipStore(entries){const now=xlsxDos(new Date()),locals=[],centrals=[];let offset=0;entries.forEach(([name,content])=>{const nb=xlsxUtf8(name),data=content instanceof Uint8Array?content:xlsxUtf8(content),crc=xlsxCrc32(data),flags=0x0800;const lh=xlsxJoin([xlsxU32(0x04034b50),xlsxU16(20),xlsxU16(flags),xlsxU16(0),xlsxU16(now.time),xlsxU16(now.day),xlsxU32(crc),xlsxU32(data.length),xlsxU32(data.length),xlsxU16(nb.length),xlsxU16(0),nb,data]);locals.push(lh);const ch=xlsxJoin([xlsxU32(0x02014b50),xlsxU16(20),xlsxU16(20),xlsxU16(flags),xlsxU16(0),xlsxU16(now.time),xlsxU16(now.day),xlsxU32(crc),xlsxU32(data.length),xlsxU32(data.length),xlsxU16(nb.length),xlsxU16(0),xlsxU16(0),xlsxU16(0),xlsxU16(0),xlsxU32(0),xlsxU32(offset),nb]);centrals.push(ch);offset+=lh.length});const central=xlsxJoin(centrals),local=xlsxJoin(locals),end=xlsxJoin([xlsxU32(0x06054b50),xlsxU16(0),xlsxU16(0),xlsxU16(entries.length),xlsxU16(entries.length),xlsxU32(central.length),xlsxU32(local.length),xlsxU16(0)]);return new Blob([local,central,end],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})}
-function xlsxStringCell(ref,value,style=0){return `<c r="${ref}" s="${style}" t="inlineStr"><is><t xml:space="preserve">${xlsxXmlEsc(value)}</t></is></c>`}
-function xlsxNumberCell(ref,value,style=5){return `<c r="${ref}" s="${style}"><v>${Number(value)||0}</v></c>`}
-function xlsxFormulaCell(ref,formula,value,style=5){return `<c r="${ref}" s="${style}"><f>${xlsxXmlEsc(formula)}</f><v>${Number(value)||0}</v></c>`}
-function buildFiscalXlsx(fy){
- const data=annualMemberTotals(fy),org=state.settings.org||'',sheetName='年度別集計',rows=[];
- const addRow=(r,cells,h)=>rows.push(`<row r="${r}"${h?` ht="${h}" customHeight="1"`:''}>${cells.join('')}</row>`);
- addRow(1,[xlsxStringCell('A1',org,1)],18);
- addRow(2,[xlsxStringCell('A2',`年度別・組合員別 行動費集計表（${fy}年度）`,2)],28);
- const makeBlock=(startIndex,startRow)=>{
-  const names=data.members.slice(startIndex,startIndex+9),noCells=[xlsxStringCell(`A${startRow}`,'組合No',4)],nameCells=[xlsxStringCell(`A${startRow+1}`,'氏　名',4)];
-  for(let i=0;i<9;i++){const col=xlsxCol(i+2);noCells.push(xlsxStringCell(`${col}${startRow}`,names[i]?String(startIndex+i+1):'',3));nameCells.push(xlsxStringCell(`${col}${startRow+1}`,names[i]||'',3))}
-  noCells.push(xlsxStringCell(`K${startRow}`,'小計',3));nameCells.push(xlsxStringCell(`K${startRow+1}`,'',3));
-  addRow(startRow,noCells,20);addRow(startRow+1,nameCells,28);
-  data.months.forEach((mm,mi)=>{const r=startRow+2+mi,cells=[xlsxStringCell(`A${r}`,mm.label,4)];let rowTotal=0;for(let i=0;i<9;i++){const col=xlsxCol(i+2),n=names[i],v=n?Math.round(data.totals[n][mm.key]||0):0;rowTotal+=v;cells.push(n&&v?xlsxNumberCell(`${col}${r}`,v,5):xlsxStringCell(`${col}${r}`,'',5))}cells.push(xlsxFormulaCell(`K${r}`,`SUM(B${r}:J${r})`,rowTotal,6));addRow(r,cells,20)});
-  const totalRow=startRow+14,totalCells=[xlsxStringCell(`A${totalRow}`,'合計額',7)];let grand=0;for(let i=0;i<9;i++){const col=xlsxCol(i+2),n=names[i];let s=0;if(n)data.months.forEach(mm=>s+=Math.round(data.totals[n][mm.key]||0));grand+=s;totalCells.push(n?xlsxFormulaCell(`${col}${totalRow}`,`SUM(${col}${startRow+2}:${col}${startRow+13})`,s,6):xlsxStringCell(`${col}${totalRow}`,'',6))}totalCells.push(xlsxFormulaCell(`K${totalRow}`,`SUM(B${totalRow}:J${totalRow})`,grand,6));addRow(totalRow,totalCells,21)
- };
- makeBlock(0,4);makeBlock(9,20);
- const created=new Date().toISOString();
- const sheetXml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="A1:K34"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="2" topLeftCell="A3" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A3" sqref="A3"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="20"/><cols><col min="1" max="1" width="13" customWidth="1"/><col min="2" max="10" width="11.5" customWidth="1"/><col min="11" max="11" width="12" customWidth="1"/></cols><sheetData>${rows.join('')}</sheetData><mergeCells count="2"><mergeCell ref="A1:K1"/><mergeCell ref="A2:K2"/></mergeCells><printOptions horizontalCentered="1"/><pageMargins left="0.25" right="0.25" top="0.3" bottom="0.3" header="0" footer="0"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="1"/></worksheet>`;
- const stylesXml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="#,##0;-#,##0;;"/></numFmts><fonts count="3"><font><sz val="10"/><name val="Yu Gothic"/><family val="2"/></font><font><b/><sz val="16"/><name val="Yu Gothic"/><family val="2"/></font><font><b/><sz val="10"/><name val="Yu Gothic"/><family val="2"/></font></fonts><fills count="5"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEEEEEE"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF7F2DC"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFF7F7F7"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FF444444"/></left><right style="thin"><color rgb="FF444444"/></right><top style="thin"><color rgb="FF444444"/></top><bottom style="thin"><color rgb="FF444444"/></bottom><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="8"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="2" fillId="2" borderId="1" xfId="0" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf><xf numFmtId="164" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf><xf numFmtId="164" fontId="2" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf><xf numFmtId="0" fontId="2" fillId="4" borderId="1" xfId="0" applyAlignment="1"><alignment horizontal="right" vertical="center"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles><dxfs count="0"/><tableStyles count="0" defaultTableStyle="TableStyleMedium2" defaultPivotStyle="PivotStyleLight16"/></styleSheet>`;
- const workbookXml=`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><fileVersion appName="xl"/><workbookPr date1904="0"/><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="20000" windowHeight="12000"/></bookViews><sheets><sheet name="${xlsxXmlEsc(sheetName)}" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">'${sheetName}'!$A$1:$K$34</definedName></definedNames><calcPr calcId="191029" fullCalcOnLoad="1" forceFullCalc="1" calcMode="auto"/></workbook>`;
- return xlsxZipStore([
-  ['[Content_Types].xml',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/><Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/></Types>`],
-  ['_rels/.rels',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties" Target="docProps/core.xml"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties" Target="docProps/app.xml"/></Relationships>`],
-  ['docProps/core.xml',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:dcmitype="http://purl.org/dc/dcmitype/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><dc:title>年度別組合員別行動費</dc:title><dc:creator>一般組合員行動費・経理入力</dc:creator><cp:lastModifiedBy>一般組合員行動費・経理入力</cp:lastModifiedBy><dcterms:created xsi:type="dcterms:W3CDTF">${created}</dcterms:created><dcterms:modified xsi:type="dcterms:W3CDTF">${created}</dcterms:modified></cp:coreProperties>`],
-  ['docProps/app.xml',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><Application>一般組合員行動費・経理入力</Application><DocSecurity>0</DocSecurity><ScaleCrop>false</ScaleCrop><HeadingPairs><vt:vector size="2" baseType="variant"><vt:variant><vt:lpstr>ワークシート</vt:lpstr></vt:variant><vt:variant><vt:i4>1</vt:i4></vt:variant></vt:vector></HeadingPairs><TitlesOfParts><vt:vector size="1" baseType="lpstr"><vt:lpstr>${sheetName}</vt:lpstr></vt:vector></TitlesOfParts><Company>${xlsxXmlEsc(org)}</Company><AppVersion>1.0</AppVersion></Properties>`],
-  ['xl/workbook.xml',workbookXml],
-  ['xl/_rels/workbook.xml.rels',`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
-  ['xl/styles.xml',stylesXml],
-  ['xl/worksheets/sheet1.xml',sheetXml]
- ])
+function xlsxReplaceCell(xml,ref,kind,value,formula=''){
+ const safeRef=ref.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+ const re=new RegExp(`<x:c\\b(?=[^>]*\\br="${safeRef}"(?:\\s|/|>))[^>]*?(?:\\/>|>[\\s\\S]*?<\\/x:c>)`);
+ const m=xml.match(re);if(!m)throw new Error(`テンプレート内にセル ${ref} がありません。`);
+ const om=m[0].match(/^<x:c\b([^>]*?)(?:\/>|>)/);let attrs=((om&&om[1])||'').replace(/\s+r="[^"]*"/g,'').replace(/\s+t="[^"]*"/g,'').trim();
+ const head=`<x:c r="${ref}"${attrs?' '+attrs:''}`;
+ let cell='';
+ if(kind==='blank')cell=`${head}/>`;
+ else if(kind==='text')cell=`${head} t="inlineStr"><x:is><x:t xml:space="preserve">${xlsxEscText(value)}</x:t></x:is></x:c>`;
+ else if(kind==='number')cell=`${head} t="n"><x:v>${Number(value)||0}</x:v></x:c>`;
+ else if(kind==='formula'){
+  const hasValue=value!==''&&value!==null&&value!==undefined;
+  cell=hasValue?`${head} t="n"><x:f>${xlsxEscText(formula)}</x:f><x:v>${Number(value)||0}</x:v></x:c>`:`${head} t="str"><x:f>${xlsxEscText(formula)}</x:f></x:c>`;
+ }
+ return xml.replace(re,cell)
 }
-function downloadFiscalExcel(){const fy=Number($('fiscalYear')?.value)||((new Date().getMonth()+1)>=4?new Date().getFullYear():new Date().getFullYear()-1);dl(buildFiscalXlsx(fy),`年度別組合員別行動費_${fy}年度.xlsx`);setTimeout(()=>alert('スマートフォン版Excelでも開ける正式な.xlsx形式でダウンロードしました。'),250)}
-
+async function buildFiscalXlsx(fy){
+ if(typeof JSZip==='undefined')throw new Error('Excel作成用ライブラリを読み込めませんでした。');
+ const res=await fetch('./annual_template.xlsx',{cache:'no-store'});if(!res.ok)throw new Error('Excelテンプレートを読み込めませんでした。');
+ const zip=await JSZip.loadAsync(await res.arrayBuffer());const sheetFile=zip.file('xl/worksheets/sheet1.xml');if(!sheetFile)throw new Error('Excelテンプレートのシートが見つかりません。');
+ let xml=await sheetFile.async('string');const data=annualMemberTotals(fy),org=state.settings.org||'';
+ xml=xlsxReplaceCell(xml,'A1','text',org);xml=xlsxReplaceCell(xml,'A2','text',`年度別・組合員別 行動費集計表（${fy}年度）`);
+ const setBlock=(startIndex,startRow)=>{
+  const names=data.members.slice(startIndex,startIndex+9);
+  for(let i=0;i<9;i++){
+   const col=xlsxCol(i+2),name=names[i]||'';
+   xml=xlsxReplaceCell(xml,`${col}${startRow}`,name?'text':'blank',name?String(startIndex+i+1):'');
+   xml=xlsxReplaceCell(xml,`${col}${startRow+1}`,name?'text':'blank',name);
+  }
+  data.months.forEach((mm,mi)=>{
+   const r=startRow+2+mi;xml=xlsxReplaceCell(xml,`A${r}`,'text',mm.label);let rowTotal=0,hasAny=false;
+   for(let i=0;i<9;i++){
+    const col=xlsxCol(i+2),name=names[i],v=name?Math.round(data.totals[name][mm.key]||0):0;
+    if(name&&v){rowTotal+=v;hasAny=true;xml=xlsxReplaceCell(xml,`${col}${r}`,'number',v)}else xml=xlsxReplaceCell(xml,`${col}${r}`,'blank','');
+   }
+   xml=xlsxReplaceCell(xml,`K${r}`,'formula',hasAny?rowTotal:'',`IF(COUNT(B${r}:J${r})=0,"",SUM(B${r}:J${r}))`);
+  });
+  const totalRow=startRow+14;let grand=0,hasGrand=false;
+  for(let i=0;i<9;i++){
+   const col=xlsxCol(i+2),name=names[i];let sum=0;
+   if(name)data.months.forEach(mm=>sum+=Math.round(data.totals[name][mm.key]||0));
+   if(name&&sum){grand+=sum;hasGrand=true}
+   xml=xlsxReplaceCell(xml,`${col}${totalRow}`,'formula',name&&sum?sum:'',`IF(COUNT(${col}${startRow+2}:${col}${startRow+13})=0,"",SUM(${col}${startRow+2}:${col}${startRow+13}))`);
+  }
+  xml=xlsxReplaceCell(xml,`K${totalRow}`,'formula',hasGrand?grand:'',`IF(COUNT(B${startRow+2}:J${startRow+13})=0,"",SUM(B${startRow+2}:J${startRow+13}))`);
+ };
+ setBlock(0,4);setBlock(9,20);zip.file('xl/worksheets/sheet1.xml',xml);
+ const bytes=await zip.generateAsync({type:'uint8array',compression:'DEFLATE',compressionOptions:{level:6}});
+ return new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'})
+}
+async function downloadFiscalExcel(){
+ const fy=Number($('fiscalYear')?.value)||((new Date().getMonth()+1)>=4?new Date().getFullYear():new Date().getFullYear()-1),btn=$('fiscalExcelBtn'),old=btn?.textContent||'';
+ if(btn){btn.disabled=true;btn.textContent='Excelを作成しています…'}
+ try{const blob=await buildFiscalXlsx(fy);dl(blob,`年度別組合員別行動費_${fy}年度.xlsx`);setTimeout(()=>alert('Excelファイルをダウンロードしました。'),250)}
+ catch(e){console.error(e);alert('Excelファイルを作成できませんでした。通信状態を確認して、もう一度お試しください。')}
+ finally{if(btn){btn.disabled=false;btn.textContent=old}}
+}
 
 function summaryCanvas(p,rows){const W=1754,H=1240,[c,x]=make(W,H);txt(x,'一般組合員 行動費集計表',W/2,60,42,'center',true);txt(x,`対象期間：${p.label}`,75,115,24);txt(x,`経理部長　${state.settings.accounting||''}`,1200,110,22);const cols=[50,120,420,590,760,970,1180,1370,1560,1705],top=165,rh=52,heads=['No.','氏名','行動件数','行動日数','合計時間','行動費','交通費','支給予定額','交通費回数'];heads.forEach((h,i)=>{rect(x,cols[i],top,cols[i+1]-cols[i],rh,2);txt(x,h,(cols[i]+cols[i+1])/2,top+rh/2,16,'center',true)});rows.forEach((r,i)=>{const y=top+rh*(i+1),vals=[i+1,r.name,r.count,r.days,fmtMin(r.min),yen(r.action),yen(r.transport),yen(r.total),r.transportCount+'回'];vals.forEach((v,j)=>{rect(x,cols[j],y,cols[j+1]-cols[j],rh,1.5);txt(x,v,j===1?cols[j]+8:(cols[j]+cols[j+1])/2,y+rh/2,15,j===1?'left':'center',j===7,cols[j+1]-cols[j]-10)})});const y=top+rh*(rows.length+1),total=rows.reduce((s,r)=>s+r.total,0),act=rows.reduce((s,r)=>s+r.action,0),tr=rows.reduce((s,r)=>s+r.transport,0);rect(x,50,y,1655,rh,2);txt(x,`合計　対象${rows.length}名　行動費 ${yen(act)}　交通費 ${yen(tr)}　支給予定額 ${yen(total)}`,W/2,y+rh/2,19,'center',true);return c}
 function jpeg(c){const b=atob(c.toDataURL('image/jpeg',.94).split(',')[1]),u=new Uint8Array(b.length);for(let i=0;i<b.length;i++)u[i]=b.charCodeAt(i);return u}function pdf(canvases,size){const enc=new TextEncoder(),chunks=[],offs=[0];let len=0;const push=v=>{if(typeof v==='string')v=enc.encode(v);chunks.push(v);len+=v.length};push('%PDF-1.4\n%âãÏÓ\n');const objs=[];const pages=canvases.map((_,i)=>3+i*3);objs.push([`<< /Type /Catalog /Pages 2 0 R >>`],[`<< /Type /Pages /Count ${canvases.length} /Kids [${pages.map(i=>i+' 0 R').join(' ')}] >>`]);canvases.forEach((c,i)=>{const [pw,ph]=size,pageId=3+i*3,imgId=pageId+1,contentId=pageId+2;objs.push([`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pw} ${ph}] /Resources << /XObject << /Im${i} ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>`]);const j=jpeg(c);objs.push([`<< /Type /XObject /Subtype /Image /Width ${c.width} /Height ${c.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${j.length} >>\nstream\n`,j,'\nendstream']);const ct=`q\n${pw} 0 0 ${ph} 0 0 cm\n/Im${i} Do\nQ\n`;objs.push([`<< /Length ${enc.encode(ct).length} >>\nstream\n${ct}endstream`])});objs.forEach((o,i)=>{offs[i+1]=len;push(`${i+1} 0 obj\n`);o.forEach(push);push('\nendobj\n')});const xr=len;push(`xref\n0 ${objs.length+1}\n0000000000 65535 f \n`);for(let i=1;i<=objs.length;i++)push(String(offs[i]).padStart(10,'0')+' 00000 n \n');push(`trailer\n<< /Size ${objs.length+1} /Root 1 0 R >>\nstartxref\n${xr}\n%%EOF`);const out=new Uint8Array(len);let pos=0;chunks.forEach(v=>{out.set(v,pos);pos+=v.length});return new Blob([out],{type:'application/pdf'})}function dl(blob,name){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)}
